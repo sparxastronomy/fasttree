@@ -201,11 +201,14 @@ template <typename T> inline void free_device_readable(sycl::queue &q, T *dev_pt
 
 // Define the coordinate type
 #if defined(FASTTREE_INTEGER_COORDS)
-using coord_t = MyIntPosType;
+using coord_t  = MyIntPosType;
+using coord_ft = MyFloatPosType;
 #elif defined(COORDS_TYPE_DOUBLE)
-using coord_t = double;
+using coord_t  = double;
+using coord_ft = double;
 #else
-using coord_t = float;
+using coord_t  = float;
+using coord_ft = float;
 #endif
 
 /**
@@ -479,15 +482,20 @@ inline BoundingBox<FloatT> compute_bbox(
     const FloatT *dev_pos_y = ensure_device_readable(q, pos_y, n, y_alloc);
     const FloatT *dev_pos_z = ensure_device_readable(q, pos_z, n, z_alloc);
 
-    FloatT *d_bbox_reduction = sycl::malloc_shared<FloatT>(6, q);
+    // Phase 5: device USM reduction buffer (no host writes to shared memory).
+    FloatT *d_bbox_reduction = sycl::malloc_device<FloatT>(6, q);
 
-    // Initialize shared memory on host with identity values for reductions
-    d_bbox_reduction[0] = type_identity_min<FloatT>();
-    d_bbox_reduction[1] = type_identity_max<FloatT>();
-    d_bbox_reduction[2] = type_identity_min<FloatT>();
-    d_bbox_reduction[3] = type_identity_max<FloatT>();
-    d_bbox_reduction[4] = type_identity_min<FloatT>();
-    d_bbox_reduction[5] = type_identity_max<FloatT>();
+    // Initialize on the device with identity values for reductions.
+    q.submit([&](sycl::handler &cgh) {
+        cgh.single_task([=]() {
+            d_bbox_reduction[0] = type_identity_min<FloatT>();
+            d_bbox_reduction[1] = type_identity_max<FloatT>();
+            d_bbox_reduction[2] = type_identity_min<FloatT>();
+            d_bbox_reduction[3] = type_identity_max<FloatT>();
+            d_bbox_reduction[4] = type_identity_min<FloatT>();
+            d_bbox_reduction[5] = type_identity_max<FloatT>();
+        });
+    });
 
     if constexpr (
         std::is_same_v<FloatT, float> || std::is_same_v<FloatT, double> ||
@@ -553,13 +561,11 @@ inline BoundingBox<FloatT> compute_bbox(
          }).wait();
     }
 
+    // Phase 5: d_bbox_reduction is device USM — stage the 6 values to host.
+    FloatT h_bb[6];
+    q.memcpy(h_bb, d_bbox_reduction, 6 * sizeof(FloatT)).wait();
     BoundingBox<FloatT> bbox = {
-        d_bbox_reduction[0],
-        d_bbox_reduction[1],
-        d_bbox_reduction[2],
-        d_bbox_reduction[3],
-        d_bbox_reduction[4],
-        d_bbox_reduction[5]
+        h_bb[0], h_bb[1], h_bb[2], h_bb[3], h_bb[4], h_bb[5]
     };
 
     sycl::free(d_bbox_reduction, q);
@@ -616,12 +622,12 @@ struct TreeSoA {
     int      *left_child;  ///< Left child index. Size: num_internal.
     int      *right_child; ///< Right child index. Size: num_internal.
     int      *parent;      ///< Parent node index. Size: num_leaves + num_internal.
-    uint32_t *id;        ///< Particle IDs (e.g. AREPO unique IDs). Size: num_leaves + num_internal.
-    int8_t   *is_ghost;  ///< Flags for local vs ghost particles. Size: num_leaves + num_internal.
-    int      *orig_idx;  ///< Original input array index of sorted particles. Size: num_leaves +
-                         ///< num_internal.
-    size_t num_leaves;   ///< Total leaf nodes (equivalent to particle count).
-    size_t num_internal; ///< Total internal nodes (equal to num_leaves - 1).
+    uint32_t *id;       ///< Particle IDs (e.g. AREPO unique IDs). Size: num_leaves + num_internal.
+    int8_t   *is_ghost; ///< Flags for local vs ghost particles. Size: num_leaves + num_internal.
+    int      *orig_idx; ///< Original input array index of sorted particles. Size: num_leaves +
+                        ///< num_internal.
+    size_t    num_leaves;   ///< Total leaf nodes (equivalent to particle count).
+    size_t    num_internal; ///< Total internal nodes (equal to num_leaves - 1).
 
     /**
      * @brief Construct a TreeSoA, allocating USM shared memory.
@@ -635,18 +641,20 @@ struct TreeSoA {
         size_t total_nodes = num_leaves + num_internal;
         if (total_nodes == 0) return;
 
-        min_x       = sycl::malloc_shared<coord_t>(total_nodes, q);
-        max_x       = sycl::malloc_shared<coord_t>(total_nodes, q);
-        min_y       = sycl::malloc_shared<coord_t>(total_nodes, q);
-        max_y       = sycl::malloc_shared<coord_t>(total_nodes, q);
-        min_z       = sycl::malloc_shared<coord_t>(total_nodes, q);
-        max_z       = sycl::malloc_shared<coord_t>(total_nodes, q);
-        left_child  = sycl::malloc_shared<int>(num_internal, q);
-        right_child = sycl::malloc_shared<int>(num_internal, q);
-        parent      = sycl::malloc_shared<int>(total_nodes, q);
-        id          = sycl::malloc_shared<uint32_t>(total_nodes, q);
-        is_ghost    = sycl::malloc_shared<int8_t>(total_nodes, q);
-        orig_idx    = sycl::malloc_shared<int>(total_nodes, q);
+        // Phase 5: tree SoA is malloc_device (zero managed page faults in the
+        // per-step HLBVH build on GPU); host access only via to_host staging.
+        min_x       = sycl::malloc_device<coord_t>(total_nodes, q);
+        max_x       = sycl::malloc_device<coord_t>(total_nodes, q);
+        min_y       = sycl::malloc_device<coord_t>(total_nodes, q);
+        max_y       = sycl::malloc_device<coord_t>(total_nodes, q);
+        min_z       = sycl::malloc_device<coord_t>(total_nodes, q);
+        max_z       = sycl::malloc_device<coord_t>(total_nodes, q);
+        left_child  = sycl::malloc_device<int>(num_internal, q);
+        right_child = sycl::malloc_device<int>(num_internal, q);
+        parent      = sycl::malloc_device<int>(total_nodes, q);
+        id          = sycl::malloc_device<uint32_t>(total_nodes, q);
+        is_ghost    = sycl::malloc_device<int8_t>(total_nodes, q);
+        orig_idx    = sycl::malloc_device<int>(total_nodes, q);
     }
 
     /**
@@ -656,18 +664,37 @@ struct TreeSoA {
      */
     void free(sycl::queue &q) {
         if (!min_x) return;
-        sycl::free(min_x, q); min_x = nullptr;
-        sycl::free(max_x, q); max_x = nullptr;
-        sycl::free(min_y, q); min_y = nullptr;
-        sycl::free(max_y, q); max_y = nullptr;
-        sycl::free(min_z, q); min_z = nullptr;
-        sycl::free(max_z, q); max_z = nullptr;
-        sycl::free(left_child, q); left_child = nullptr;
-        sycl::free(right_child, q); right_child = nullptr;
-        sycl::free(parent, q); parent = nullptr;
-        if (id) { sycl::free(id, q); id = nullptr; }
-        if (is_ghost) { sycl::free(is_ghost, q); is_ghost = nullptr; }
-        if (orig_idx) { sycl::free(orig_idx, q); orig_idx = nullptr; }
+        q.wait();
+        sycl::free(min_x, q);
+        min_x = nullptr;
+        sycl::free(max_x, q);
+        max_x = nullptr;
+        sycl::free(min_y, q);
+        min_y = nullptr;
+        sycl::free(max_y, q);
+        max_y = nullptr;
+        sycl::free(min_z, q);
+        min_z = nullptr;
+        sycl::free(max_z, q);
+        max_z = nullptr;
+        sycl::free(left_child, q);
+        left_child = nullptr;
+        sycl::free(right_child, q);
+        right_child = nullptr;
+        sycl::free(parent, q);
+        parent = nullptr;
+        if (id) {
+            sycl::free(id, q);
+            id = nullptr;
+        }
+        if (is_ghost) {
+            sycl::free(is_ghost, q);
+            is_ghost = nullptr;
+        }
+        if (orig_idx) {
+            sycl::free(orig_idx, q);
+            orig_idx = nullptr;
+        }
         num_leaves = num_internal = 0;
     }
 };
@@ -681,7 +708,7 @@ struct TreeSoA {
  */
 struct TreePool {
     TreeSoA *tree     = nullptr;
-    size_t   capacity = 0;  // current num_leaves capacity
+    size_t   capacity = 0; // current num_leaves capacity
 
     /**
      * Ensure the tree can hold n_total leaves.
@@ -695,8 +722,8 @@ struct TreePool {
                 delete tree;
             }
             size_t new_cap = n_total + n_total / 2 + 1024;
-            tree     = new TreeSoA(q, new_cap);
-            capacity = new_cap;
+            tree           = new TreeSoA(q, new_cap);
+            capacity       = new_cap;
         }
         // Update active leaf/internal counts for this step's n_total
         tree->num_leaves   = n_total;
@@ -718,28 +745,46 @@ struct TreePool {
  * @brief Persistent scratch buffers for BVH construction.
  */
 struct BvhScratch {
-    sfc_key  *d_smk        = nullptr;
-    size_t   *d_indices    = nullptr;
-    uint64_t *d_sort_keys  = nullptr;
-    size_t    capacity     = 0;
+    sfc_key  *d_smk       = nullptr;
+    size_t   *d_indices   = nullptr;
+    uint64_t *d_sort_keys = nullptr;
+    int      *d_counters  = nullptr;
+    size_t    capacity    = 0;
 
     void ensure(size_t n, sycl::queue &q) {
         if (n > capacity) {
-            if (d_smk)       sycl::free(d_smk, q);
-            if (d_indices)   sycl::free(d_indices, q);
+            if (d_smk || d_indices || d_sort_keys || d_counters) q.wait();
+            if (d_smk) sycl::free(d_smk, q);
+            if (d_indices) sycl::free(d_indices, q);
             if (d_sort_keys) sycl::free(d_sort_keys, q);
-            size_t nc = n + n / 2 + 1024;
-            d_smk       = sycl::malloc_shared<sfc_key>(nc, q);
-            d_indices   = sycl::malloc_shared<size_t>(nc, q);
-            d_sort_keys = sycl::malloc_shared<uint64_t>(nc, q);
+            if (d_counters) sycl::free(d_counters, q);
+            size_t nc   = n + n / 2 + 1024;
+            d_smk       = sycl::malloc_device<sfc_key>(nc, q); // Phase 5
+            d_indices   = sycl::malloc_device<size_t>(nc, q);   // Phase 5
+            d_sort_keys = sycl::malloc_device<uint64_t>(nc, q); // Phase 5
+            d_counters  = sycl::malloc_device<int>(nc, q);      // Phase 5
             capacity    = nc;
         }
     }
 
     void free_all(sycl::queue &q) {
-        if (d_smk)       { sycl::free(d_smk, q);       d_smk       = nullptr; }
-        if (d_indices)   { sycl::free(d_indices, q);   d_indices   = nullptr; }
-        if (d_sort_keys) { sycl::free(d_sort_keys, q); d_sort_keys = nullptr; }
+        if (d_smk || d_indices || d_sort_keys || d_counters) q.wait();
+        if (d_smk) {
+            sycl::free(d_smk, q);
+            d_smk = nullptr;
+        }
+        if (d_indices) {
+            sycl::free(d_indices, q);
+            d_indices = nullptr;
+        }
+        if (d_sort_keys) {
+            sycl::free(d_sort_keys, q);
+            d_sort_keys = nullptr;
+        }
+        if (d_counters) {
+            sycl::free(d_counters, q);
+            d_counters = nullptr;
+        }
         capacity = 0;
     }
 };
@@ -779,7 +824,8 @@ inline void build_tree(
     const coord_t  *sorted_z        = nullptr,
     const uint32_t *sorted_id       = nullptr,
     const int8_t   *sorted_is_ghost = nullptr,
-    const int      *sorted_orig_idx = nullptr
+    const int      *sorted_orig_idx = nullptr,
+    int            *counters_buf    = nullptr
 ) {
     size_t n = tree.num_leaves;
     if (n == 0) return;
@@ -923,7 +969,8 @@ inline void build_tree(
     }
 
     // 3. Compute internal bounding boxes (bottom-up)
-    int *counters = sycl::malloc_shared<int>(n - 1, q);
+    const bool owned_counters = (counters_buf == nullptr);
+    int       *counters       = owned_counters ? sycl::malloc_device<int>(n - 1, q) : counters_buf;
     if (!counters) {
         free_device_readable(q, dev_keys, keys_alloc);
         if (dev_x && dev_y && dev_z) {
@@ -968,7 +1015,7 @@ inline void build_tree(
          }
      }).wait();
 
-    sycl::free(counters, q);
+    if (owned_counters) sycl::free(counters, q);
 
     free_device_readable(q, dev_keys, keys_alloc);
     if (dev_x && dev_y && dev_z) {
@@ -989,8 +1036,9 @@ inline void build_tree(
  *
  * Return type:
  *   - float/double coordinates → double (squared Euclidean distance)
- *   - integer coordinates, PERIODIC_BC defined   → uint64_t (shifted integer squared distance)
- *   - integer coordinates, PERIODIC_BC undefined → uint64_t (shifted integer squared distance)
+ *   - integer coordinates, PERIODIC_BC + FASTTREE_INTEGER_COORDS defined → uint64_t (toroidal
+ *     periodic squared distance via two's-complement wraparound)
+ *   - integer coordinates, otherwise → uint64_t (shifted integer squared distance)
  *
  * The _DIST_SHIFT pre-shift on each axis distance prevents uint64_t overflow
  * when squaring and summing three axis components.
@@ -1012,7 +1060,10 @@ node_distance_sq(T px, T py, T pz, T bmin_x, T bmax_x, T bmin_y, T bmax_y, T bmi
         // Each axis gap is right-shifted by _DIST_SHIFT before squaring
         // to keep the 3-axis squared sum within uint64_t.
 
-#ifdef PERIODIC_BC
+// Toroidal distance only in integer-coordinate builds: in float builds the
+// constexpr float branch above is taken, and this branch must not even be
+// parsed (MyIntPosType is not guaranteed to exist in float mode).
+#if defined(PERIODIC_BC) && defined(FASTTREE_INTEGER_COORDS)
         // ── Periodic boundary (toroidal) ──────────────────────────
         // The domain wraps: coordinate 0 and coordinate 2^B are the same point.
         // Distance from val to the interval [lo, hi] on a torus of period 2^B:
@@ -2279,7 +2330,7 @@ inline void build_bvh(
     });
 
     // 6. Build Tree Topology & Compute Internal Node BBoxes (leaving leaf arrays already set)
-    build_tree(q, tree, d_smk);
+    build_tree(q, tree, d_smk, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scratch.d_counters);
 
     // Cleanup staging buffers
     free_device_readable(q, dev_pos_x, x_alloc);

@@ -143,18 +143,21 @@ inline uint64_t get_lo_word(const uint128_t &w) noexcept {
 // ================================================================
 
 #if defined(POSITIONS_IN_32BIT)
+using MyFloatPosType     = float;
 using MyIntPosType       = uint32_t;
 using MyIntPosTypeSigned = int32_t;
 #define BITS_FOR_POSITIONS 32
 #define MAX_BITS_PER_DIM 32
 
 #elif defined(POSITIONS_IN_64BIT)
+using MyFloatPosType     = double;
 using MyIntPosType       = uint64_t;
 using MyIntPosTypeSigned = int64_t;
 #define BITS_FOR_POSITIONS 64
 #define MAX_BITS_PER_DIM 64
 
 #elif defined(POSITIONS_IN_128BIT)
+using MyFloatPosType     = double; // No native 128-bit float
 using MyIntPosType       = uint128_t;
 using MyIntPosTypeSigned = int64_t;
 #define BITS_FOR_POSITIONS 128
@@ -311,11 +314,21 @@ inline uint32_t extract_bucket_id(const sfc_key &k, int m) noexcept {
     int      shift  = (KEY_TOTAL_BITS > m) ? (KEY_TOTAL_BITS - m) : 0;
     return static_cast<uint32_t>(sort_k >> shift);
 #elif defined(POSITIONS_IN_64BIT)
-    int shift = (63 > m) ? (63 - m) : 0;
-    return static_cast<uint32_t>(k.is >> shift);
+    // Top (KEY_TOTAL_BITS - 64) bits live in the low bits of k.is
+    // (62 bits for BITS_PER_DIMENSION = 42, KEY_TOTAL_BITS = 126).
+    constexpr int hi_bits = KEY_TOTAL_BITS - 64;
+    if (hi_bits >= m) {
+        return static_cast<uint32_t>(k.is >> (hi_bits - m));
+    }
+    const int lo_bits = m - hi_bits;
+    return static_cast<uint32_t>((k.is << lo_bits) | (k.ls >> (64 - lo_bits)));
 #else
-    int shift = (64 > m) ? (64 - m) : 0;
-    return static_cast<uint32_t>(k.is.lo >> shift);
+    constexpr int hi_bits = KEY_TOTAL_BITS - 128;
+    if (hi_bits >= m) {
+        return static_cast<uint32_t>(k.is.lo >> (hi_bits - m));
+    }
+    const int lo_bits = m - hi_bits;
+    return static_cast<uint32_t>((k.is.lo << lo_bits) | (k.ls.hi >> (64 - lo_bits)));
 #endif
 }
 
