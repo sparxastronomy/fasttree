@@ -2,7 +2,9 @@
 #define SYCL_FASTTREE_SFC_PEANO_HILBERT_HPP
 
 #include <sycl/sycl.hpp>
+
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdint>
@@ -71,6 +73,12 @@ struct uint128_t {
 
     constexpr uint128_t &operator|=(uint64_t v) noexcept {
         lo |= v;
+        return *this;
+    }
+
+    constexpr uint128_t &operator|=(const uint128_t &o) noexcept {
+        hi |= o.hi;
+        lo |= o.lo;
         return *this;
     }
 
@@ -317,16 +325,12 @@ inline uint32_t extract_bucket_id(const sfc_key &k, int m) noexcept {
     // Top (KEY_TOTAL_BITS - 64) bits live in the low bits of k.is
     // (62 bits for BITS_PER_DIMENSION = 42, KEY_TOTAL_BITS = 126).
     constexpr int hi_bits = KEY_TOTAL_BITS - 64;
-    if (hi_bits >= m) {
-        return static_cast<uint32_t>(k.is >> (hi_bits - m));
-    }
+    if (hi_bits >= m) { return static_cast<uint32_t>(k.is >> (hi_bits - m)); }
     const int lo_bits = m - hi_bits;
     return static_cast<uint32_t>((k.is << lo_bits) | (k.ls >> (64 - lo_bits)));
 #else
     constexpr int hi_bits = KEY_TOTAL_BITS - 128;
-    if (hi_bits >= m) {
-        return static_cast<uint32_t>(k.is.lo >> (hi_bits - m));
-    }
+    if (hi_bits >= m) { return static_cast<uint32_t>(k.is.lo >> (hi_bits - m)); }
     const int lo_bits = m - hi_bits;
     return static_cast<uint32_t>((k.is.lo << lo_bits) | (k.ls.hi >> (64 - lo_bits)));
 #endif
@@ -387,6 +391,136 @@ static constexpr uint8_t subpix3[48][8] = {
     {7, 6, 4, 5, 0, 1, 3, 2}, {6, 1, 5, 2, 7, 0, 4, 3}, {5, 4, 6, 7, 2, 3, 1, 0},
     {4, 3, 7, 0, 5, 2, 6, 1}, {3, 2, 0, 1, 4, 5, 7, 6}, {2, 5, 1, 6, 3, 4, 0, 7}
 };
+
+// ================================================================
+// SECTION 6.5: Inverse Peano-Hilbert tables & top-tree key helpers
+// (Phase 6, MPI-OPTIMIZATION.SCALING.md — AREPO-style adaptive
+// top-level octree needs the exact inverse map ph_child -> octant)
+// ================================================================
+
+namespace detail {
+/// Constexpr inverse of subpix3: inv_subpix3_impl(rot, j) = pix with
+/// subpix3[rot][pix] == j (subpix3 rows are permutations of 0..7).
+constexpr uint8_t inv_subpix3_impl(int rot, int j) noexcept {
+    for (int pix = 0; pix < 8; ++pix) {
+        if (subpix3[rot][pix] == static_cast<uint8_t>(j)) return static_cast<uint8_t>(pix);
+    }
+    return 0xFF;
+}
+
+constexpr auto make_inv_subpix3() noexcept {
+    std::array<std::array<uint8_t, 8>, 48> t{};
+    for (int r = 0; r < 48; ++r) {
+        for (int j = 0; j < 8; ++j) {
+            t[r][j] = inv_subpix3_impl(r, j);
+        }
+    }
+    return t;
+}
+} // namespace detail
+
+/**
+ * @brief Exact inverse of subpix3: inv_subpix3[rot][j] = spatial octant pix
+ *        whose Peano-Hilbert child index is j, i.e.
+ *        subpix3[rot][inv_subpix3[rot][j]] == j for all 48x8 entries.
+ */
+static constexpr auto inv_subpix3 = detail::make_inv_subpix3();
+
+static_assert(
+    [] {
+        for (int r = 0; r < 48; ++r) {
+            for (int j = 0; j < 8; ++j) {
+                if (subpix3[r][inv_subpix3[r][j]] != static_cast<uint8_t>(j)) return false;
+            }
+        }
+        return true;
+    }(),
+    "inv_subpix3 must be the exact inverse of subpix3"
+);
+
+/**
+ * @brief Maps a Peano-Hilbert child index j of a node at `level` with
+ *        rotation state `rot` to its spatial octant and child rotation.
+ *
+ * @param[in]  level          Depth of the PARENT node (root = 0).
+ * @param[in]  rot            Parent rotation state (0..47).
+ * @param[in]  j              PH child index 0..7.
+ * @param[out] out_bx/out_by/out_bz  Spatial octant bits (pix = bx<<2|by<<1|bz).
+ * @param[out] out_child_rot  Child rotation state (rottable3[rot][pix]).
+ */
+inline void child_cube_state(
+    int      level,
+    uint8_t  rot,
+    int      j,
+    uint8_t &out_bx,
+    uint8_t &out_by,
+    uint8_t &out_bz,
+    uint8_t &out_child_rot
+) noexcept {
+    (void)level;
+    const uint8_t pix = inv_subpix3[rot][static_cast<uint8_t>(j)];
+    out_bx            = static_cast<uint8_t>((pix >> 2) & 1u);
+    out_by            = static_cast<uint8_t>((pix >> 1) & 1u);
+    out_bz            = static_cast<uint8_t>(pix & 1u);
+    out_child_rot     = rottable3[rot][pix];
+}
+
+/**
+ * @brief ORs `nbits` (<= 64) of `bits` into the multi-word sfc_key register
+ *        {hs, is, ls} at `bit_offset` counted from the LSB of `ls`
+ *        (the final-key layout: chunk pushed at encode iteration t lives at
+ *        bits [3*(BITS_PER_DIMENSION-1-t), +3)).
+ */
+inline void sfc_key_or_bits_at(sfc_key &key, int bit_offset, uint64_t bits, int nbits) noexcept {
+    if (bit_offset < 0 || nbits <= 0) return;
+#if defined(POSITIONS_IN_128BIT)
+    uint128_t words[3] = {key.ls, key.is, key.hs}; // word 0 = least significant
+#else
+    MyIntPosType words[3] = {key.ls, key.is, key.hs};
+#endif
+    constexpr int W   = BITS_FOR_POSITIONS;
+    int           w   = bit_offset / W;
+    int           b   = bit_offset % W;
+    uint64_t      v   = bits;
+    int           rem = nbits;
+    while (rem > 0 && w < 3) {
+        const int      take  = (W - b < rem) ? (W - b) : rem;
+        const uint64_t maskv = (take >= 64) ? ~0ULL : ((1ULL << take) - 1ULL);
+        const uint64_t chunk = v & maskv;
+#if defined(POSITIONS_IN_128BIT)
+        uint128_t c(chunk);
+        c <<= b;
+        words[w] |= c;
+#else
+        words[w] |= static_cast<MyIntPosType>(chunk) << b;
+#endif
+        v >>= take;
+        rem -= take;
+        ++w;
+        b = 0;
+    }
+    key.ls = words[0];
+    key.is = words[1];
+    key.hs = words[2];
+}
+
+/**
+ * @brief Returns parent_start with the 3 bits of PH child `child_j` placed
+ *        at bit offset 3*(BITS_PER_DIMENSION-1-parent_level) — the exact
+ *        final-key position of a depth-(parent_level+1) node's chunk.
+ */
+inline sfc_key
+sfc_key_add_child_bits(const sfc_key &parent_start, int child_j, int parent_level) noexcept {
+    sfc_key k = parent_start;
+    // sfc_encode3D loops `for bit = B-1 downto 0` and key_push_3bits does
+    // ls=(ls<<3)|chunk, so the chunk for spatial bit `bit` lands at final-key
+    // bits [3*bit, +3). A level-`parent_level` node is pinned by spatial bits
+    // B-1 .. B-parent_level; its children add spatial bit (B-1-parent_level),
+    // i.e. key bits [3*(B-1-parent_level), +3).
+    const int bit_off = 3 * (BITS_PER_DIMENSION - 1 - parent_level);
+    sfc_key_or_bits_at(k, bit_off, static_cast<uint64_t>(child_j & 7), 3);
+    return k;
+}
 
 // ================================================================
 // SECTION 7: Key shift-register accumulation
