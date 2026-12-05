@@ -1903,7 +1903,17 @@ inline void dispatch_self_knn_grouped_small_k(
     bool is_cpu = q.get_device().is_cpu();
     int  w      = is_cpu ? get_native_sub_group_width(q) : 32;
 
+    // Compile-time dead-arm elimination: on non-CPU devices w is hard-coded
+    // to 32 above, so for nvptx targets the 4/8/16/64 arms can never execute;
+    // on x86-64 CPUs no native vector width exceeds 16 lanes, so the 64 arm
+    // is dead there. Dropping them removes dead reqd_sub_group_size kernel
+    // instantiations from AOT device compilation (sycl-post-link / opencl-aot
+    // / ptxas) in every binary. The target macros are set by the voronex
+    // CMake files (VORONEX_SYCL_TARGET_*); standalone fasttree builds define
+    // none of them and keep all arms. case 32/default is always kept as the
+    // runtime fallback.
     switch (w) {
+#if !defined(VORONEX_SYCL_TARGET_NVPTX)
     case 4:
         self_knn_query_grouped_small_k<_MAX_K_, 4>(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
@@ -1919,11 +1929,14 @@ inline void dispatch_self_knn_grouped_small_k(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
         );
         break;
+#if !defined(VORONEX_SYCL_TARGET_SPIR64_X86_64)
     case 64:
         self_knn_query_grouped_small_k<_MAX_K_, 64>(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
         );
         break;
+#endif
+#endif
     case 32:
     default:
         self_knn_query_grouped_small_k<_MAX_K_, 32>(
@@ -1947,7 +1960,10 @@ inline void dispatch_self_knn_grouped_large_k(
     bool is_cpu = q.get_device().is_cpu();
     int  w      = is_cpu ? get_native_sub_group_width(q) : 32;
 
+    // See dispatch_self_knn_grouped_small_k above for the rationale: dead
+    // sub-group-width arms are compiled out per SYCL target macro.
     switch (w) {
+#if !defined(VORONEX_SYCL_TARGET_NVPTX)
     case 4:
         self_knn_query_grouped_large_k<_MAX_K_, 4>(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
@@ -1963,11 +1979,14 @@ inline void dispatch_self_knn_grouped_large_k(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
         );
         break;
+#if !defined(VORONEX_SYCL_TARGET_SPIR64_X86_64)
     case 64:
         self_knn_query_grouped_large_k<_MAX_K_, 64>(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
         );
         break;
+#endif
+#endif
     case 32:
     default:
         self_knn_query_grouped_large_k<_MAX_K_, 32>(

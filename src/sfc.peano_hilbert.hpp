@@ -394,7 +394,7 @@ static constexpr uint8_t subpix3[48][8] = {
 
 // ================================================================
 // SECTION 6.5: Inverse Peano-Hilbert tables & top-tree key helpers
-// (Phase 6, MPI-OPTIMIZATION.SCALING.md — AREPO-style adaptive
+// (Phase 6, plans/MPI-OPTIMIZATION.SCALING.md — AREPO-style adaptive
 // top-level octree needs the exact inverse map ph_child -> octant)
 // ================================================================
 
