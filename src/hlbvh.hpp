@@ -991,16 +991,15 @@ inline void build_tree(
              int p = p_parent[curr];
              if (p < 0 || p >= (int)n - 1) break;
 
+             // Device-scope acq_rel arrival counter: release publishes child AABBs written
+             // before this atomic, acquire makes the sibling's AABB visible to the 2nd arriver.
              auto atomic_ref = sycl::atomic_ref<
                  int,
-                 sycl::memory_order::seq_cst, // Strictly sequence memory operations
-                 sycl::memory_scope::system,  // Force system-wide (cross-core) cache coherency
+                 sycl::memory_order::acq_rel,
+                 sycl::memory_scope::device,
                  sycl::access::address_space::global_space>(counters[p]);
 
              if (atomic_ref.fetch_add(1) == 0) return; // First child to arrive
-
-             // Fence: ensure all writes to child BBs are visible before reading them
-             sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
 
              // Second child arrived, compute BB using sfc_min/sfc_max
              int l      = p_left_child[p];
@@ -1571,9 +1570,14 @@ void self_knn_query_grouped_small_k(
     q.submit([&](sycl::handler &h) {
         h.parallel_for(
             sycl::nd_range<1>(num_groups * WARP, WARP),
+#if defined(VORONEX_SYCL_TARGET_OMP_ACPP) || defined(VORONEX_SYCL_TARGET_NATIVE_CPU)
+            [=](sycl::nd_item<1> item) {
+                int             lane   = static_cast<int>(item.get_local_id(0));
+#else
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP)]] {
                 sycl::sub_group sg     = item.get_sub_group();
-                int             lane   = static_cast<int>(sg.get_local_id()[0]);
+                int             lane   = static_cast<int>(item.get_local_id(0));
+#endif
                 int             group  = static_cast<int>(item.get_group(0));
                 int             q_slot = group * WARP + lane;
 
@@ -1612,7 +1616,11 @@ void self_knn_query_grouped_small_k(
                     // bother reading children/leaf data at all: if every active
                     // lane has already pruned this node, skip the work entirely.
                     bool mine_pruned     = active && heap.should_prune(d2, k);
+#if defined(VORONEX_SYCL_TARGET_OMP_ACPP) || defined(VORONEX_SYCL_TARGET_NATIVE_CPU)
+                    bool anyone_needs_it = sycl::any_of_group(item.get_group(), active && !mine_pruned);
+#else
                     bool anyone_needs_it = sycl::any_of_group(sg, active && !mine_pruned);
+#endif
 
                     if (!anyone_needs_it) continue; // whole warp skips together — no divergence
 
@@ -1744,9 +1752,14 @@ void self_knn_query_grouped_large_k(
 
         h.parallel_for(
             sycl::nd_range<1>(num_groups * WARP, WARP),
+#if defined(VORONEX_SYCL_TARGET_OMP_ACPP) || defined(VORONEX_SYCL_TARGET_NATIVE_CPU)
+            [=](sycl::nd_item<1> item) {
+                int             lane   = static_cast<int>(item.get_local_id(0));
+#else
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP)]] {
                 sycl::sub_group sg     = item.get_sub_group();
-                int             lane   = static_cast<int>(sg.get_local_id()[0]);
+                int             lane   = static_cast<int>(item.get_local_id(0));
+#endif
                 int             group  = static_cast<int>(item.get_group(0));
                 int             q_slot = group * WARP + lane;
 
@@ -1783,7 +1796,11 @@ void self_knn_query_grouped_large_k(
                     bool mine_pruned     = active && LocalMaxHeap<heap_dist_t, int>::should_prune(
                                                          lane, d2, sh_dist, count, k, k
                                                      );
+#if defined(VORONEX_SYCL_TARGET_OMP_ACPP) || defined(VORONEX_SYCL_TARGET_NATIVE_CPU)
+                    bool anyone_needs_it = sycl::any_of_group(item.get_group(), active && !mine_pruned);
+#else
                     bool anyone_needs_it = sycl::any_of_group(sg, active && !mine_pruned);
+#endif
                     if (!anyone_needs_it) continue;
 
                     if (node >= static_cast<int>(n) - 1 && n > 1) {
@@ -1872,21 +1889,34 @@ void self_knn_query_grouped_large_k(
 /**
  * @brief Returns the device's native sub-group size (warp/wavefront/SIMD width).
  *
- * Queries the SYCL device for supported sub_group_sizes and picks the maximum
- * native width (clamped to supported static dispatch widths) to ensure optimal
- * performance and avoid software sub-group emulation.
+ * Queries `sub_group_sizes` on GPU devices (preferring the smallest width >= 32,
+ * e.g. 32 on NVIDIA/RDNA and 64 on AMD CDNA) and `native_vector_width_*` on CPU
+ * devices (clamped to >= 4 so AdaptiveCpp OpenMP never collapses to width 1).
  */
 inline int get_native_sub_group_width(const sycl::queue &q) {
     auto dev = q.get_device();
-    if constexpr (std::is_same_v<coord_t, double>) {
-        return dev.get_info<sycl::info::device::native_vector_width_double>();
-    } else if constexpr (std::is_same_v<coord_t, float>) {
-        return dev.get_info<sycl::info::device::native_vector_width_float>();
-    } else if constexpr (sizeof(coord_t) == 8) { // uint64_t position rep
-        return dev.get_info<sycl::info::device::native_vector_width_long>();
-    } else { // 32-bit integer position rep
-        return dev.get_info<sycl::info::device::native_vector_width_int>();
+    if (!dev.is_cpu()) {
+        auto sizes = dev.get_info<sycl::info::device::sub_group_sizes>();
+        size_t best_ge32 = 0;
+        size_t max_sz    = 0;
+        for (size_t s : sizes) {
+            if (s >= 32 && (best_ge32 == 0 || s < best_ge32)) best_ge32 = s;
+            if (s > max_sz) max_sz = s;
+        }
+        if (best_ge32 != 0) return static_cast<int>(best_ge32);
+        return max_sz != 0 ? static_cast<int>(max_sz) : 32;
     }
+    int w = 4;
+    if constexpr (std::is_same_v<coord_t, double>) {
+        w = static_cast<int>(dev.get_info<sycl::info::device::native_vector_width_double>());
+    } else if constexpr (std::is_same_v<coord_t, float>) {
+        w = static_cast<int>(dev.get_info<sycl::info::device::native_vector_width_float>());
+    } else if constexpr (sizeof(coord_t) == 8) { // uint64_t position rep
+        w = static_cast<int>(dev.get_info<sycl::info::device::native_vector_width_long>());
+    } else { // 32-bit integer position rep
+        w = static_cast<int>(dev.get_info<sycl::info::device::native_vector_width_int>());
+    }
+    return w < 4 ? 4 : w;
 }
 
 template <int _MAX_K_ = 32>
@@ -1900,20 +1930,49 @@ inline void dispatch_self_knn_grouped_small_k(
     dist_t        *dev_result_dists,
     bool           exclude_self
 ) {
-    bool is_cpu = q.get_device().is_cpu();
-    int  w      = is_cpu ? get_native_sub_group_width(q) : 32;
+    const int w = get_native_sub_group_width(q);
 
-    // Compile-time dead-arm elimination: on non-CPU devices w is hard-coded
-    // to 32 above, so for nvptx targets the 4/8/16/64 arms can never execute;
-    // on x86-64 CPUs no native vector width exceeds 16 lanes, so the 64 arm
-    // is dead there. Dropping them removes dead reqd_sub_group_size kernel
-    // instantiations from AOT device compilation (sycl-post-link / opencl-aot
-    // / ptxas) in every binary. The target macros are set by the voronex
-    // CMake files (VORONEX_SYCL_TARGET_*); standalone fasttree builds define
-    // none of them and keep all arms. case 32/default is always kept as the
-    // runtime fallback.
+#if defined(VORONEX_SYCL_TARGET_NVPTX)
+    (void)w;
+    self_knn_query_grouped_small_k<_MAX_K_, 32>(
+        q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+    );
+#elif defined(VORONEX_SYCL_TARGET_AMDGCN)
+    if (w == 64) {
+        self_knn_query_grouped_small_k<_MAX_K_, 64>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+    } else {
+        self_knn_query_grouped_small_k<_MAX_K_, 32>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+    }
+#elif defined(VORONEX_SYCL_TARGET_SPIR64_X86_64)
     switch (w) {
-#if !defined(VORONEX_SYCL_TARGET_NVPTX)
+    case 4:
+        self_knn_query_grouped_small_k<_MAX_K_, 4>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+        break;
+    case 16:
+        self_knn_query_grouped_small_k<_MAX_K_, 16>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+        break;
+    case 8:
+    default:
+        self_knn_query_grouped_small_k<_MAX_K_, 8>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+        break;
+    }
+#elif defined(VORONEX_SYCL_TARGET_OMP_ACPP) || defined(VORONEX_SYCL_TARGET_NATIVE_CPU)
+    (void)w;
+    self_knn_query_grouped_small_k<_MAX_K_, 8>(
+        q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+    );
+#else
+    switch (w) {
     case 4:
         self_knn_query_grouped_small_k<_MAX_K_, 4>(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
@@ -1929,14 +1988,11 @@ inline void dispatch_self_knn_grouped_small_k(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
         );
         break;
-#if !defined(VORONEX_SYCL_TARGET_SPIR64_X86_64)
     case 64:
         self_knn_query_grouped_small_k<_MAX_K_, 64>(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
         );
         break;
-#endif
-#endif
     case 32:
     default:
         self_knn_query_grouped_small_k<_MAX_K_, 32>(
@@ -1944,6 +2000,7 @@ inline void dispatch_self_knn_grouped_small_k(
         );
         break;
     }
+#endif
 }
 
 template <int _MAX_K_ = 256>
@@ -1957,13 +2014,49 @@ inline void dispatch_self_knn_grouped_large_k(
     dist_t        *dev_result_dists,
     bool           exclude_self
 ) {
-    bool is_cpu = q.get_device().is_cpu();
-    int  w      = is_cpu ? get_native_sub_group_width(q) : 32;
+    const int w = get_native_sub_group_width(q);
 
-    // See dispatch_self_knn_grouped_small_k above for the rationale: dead
-    // sub-group-width arms are compiled out per SYCL target macro.
+#if defined(VORONEX_SYCL_TARGET_NVPTX)
+    (void)w;
+    self_knn_query_grouped_large_k<_MAX_K_, 32>(
+        q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+    );
+#elif defined(VORONEX_SYCL_TARGET_AMDGCN)
+    if (w == 64) {
+        self_knn_query_grouped_large_k<_MAX_K_, 64>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+    } else {
+        self_knn_query_grouped_large_k<_MAX_K_, 32>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+    }
+#elif defined(VORONEX_SYCL_TARGET_SPIR64_X86_64)
     switch (w) {
-#if !defined(VORONEX_SYCL_TARGET_NVPTX)
+    case 4:
+        self_knn_query_grouped_large_k<_MAX_K_, 4>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+        break;
+    case 16:
+        self_knn_query_grouped_large_k<_MAX_K_, 16>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+        break;
+    case 8:
+    default:
+        self_knn_query_grouped_large_k<_MAX_K_, 8>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+        break;
+    }
+#elif defined(VORONEX_SYCL_TARGET_OMP_ACPP) || defined(VORONEX_SYCL_TARGET_NATIVE_CPU)
+    (void)w;
+    self_knn_query_grouped_large_k<_MAX_K_, 8>(
+        q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+    );
+#else
+    switch (w) {
     case 4:
         self_knn_query_grouped_large_k<_MAX_K_, 4>(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
@@ -1979,14 +2072,11 @@ inline void dispatch_self_knn_grouped_large_k(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
         );
         break;
-#if !defined(VORONEX_SYCL_TARGET_SPIR64_X86_64)
     case 64:
         self_knn_query_grouped_large_k<_MAX_K_, 64>(
             q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
         );
         break;
-#endif
-#endif
     case 32:
     default:
         self_knn_query_grouped_large_k<_MAX_K_, 32>(
@@ -1994,6 +2084,7 @@ inline void dispatch_self_knn_grouped_large_k(
         );
         break;
     }
+#endif
 }
 
 template <int _MAX_K_ = 32>
