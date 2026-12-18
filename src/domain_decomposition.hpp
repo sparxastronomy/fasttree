@@ -322,8 +322,8 @@ inline std::vector<sfc_key> get_deterministic_splitters(
         sfc_encode(q, p, d_keys, global_bbox);
 
         // 2. Sort the keys locally to find proper percentiles
-        auto policy = oneapi::dpl::execution::make_device_policy(q);
-        oneapi::dpl::sort(policy, d_keys, d_keys + n);
+        if (!q.is_in_order()) q.wait();
+        fasttree::alg::sort_keys(q, d_keys, n);
 
         // 3. Stride-based deterministic sampling
         sfc_key *d_samples = sycl::malloc_shared<sfc_key>(S, q);
@@ -503,14 +503,10 @@ inline particles<FloatT> redistribute_particles(
         }
     }
 
-    // 7. Sort particle indices by destination rank on GPU (using oneDPL zip_iterator)
+    // 7. Sort particle indices by destination rank on GPU
     if (n > 0) {
-        auto policy    = oneapi::dpl::execution::make_device_policy(q);
-        auto zip_begin = oneapi::dpl::make_zip_iterator(d_dest_ranks, d_indices);
-        auto zip_end   = zip_begin + n;
-        oneapi::dpl::sort(policy, zip_begin, zip_end, [](auto a, auto b) {
-            return std::get<0>(a) < std::get<0>(b);
-        });
+        if (!q.is_in_order()) q.wait();
+        fasttree::alg::sort_by_key(q, d_dest_ranks, d_indices, n);
         q.wait();
     }
 

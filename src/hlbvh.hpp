@@ -2,13 +2,10 @@
 #define SYCL_FASTTREE_HLBVH_HPP
 
 #include "maxheap.hpp"
-#include <oneapi/dpl/algorithm>
-#include <oneapi/dpl/execution>
-#include <oneapi/dpl/iterator>
+#include "sycl_sort.hpp"
 #include <sycl/sycl.hpp>
 #include <algorithm>
 #include <cmath>
-#include <execution>
 #include <limits>
 #include <numeric>
 #include <vector>
@@ -746,6 +743,7 @@ struct TreePool {
  */
 struct BvhScratch {
     sfc_key  *d_smk       = nullptr;
+    sfc_key  *d_smk_tmp   = nullptr;
     size_t   *d_indices   = nullptr;
     uint64_t *d_sort_keys = nullptr;
     int      *d_counters  = nullptr;
@@ -753,13 +751,15 @@ struct BvhScratch {
 
     void ensure(size_t n, sycl::queue &q) {
         if (n > capacity) {
-            if (d_smk || d_indices || d_sort_keys || d_counters) q.wait();
+            if (d_smk || d_smk_tmp || d_indices || d_sort_keys || d_counters) q.wait();
             if (d_smk) sycl::free(d_smk, q);
+            if (d_smk_tmp) sycl::free(d_smk_tmp, q);
             if (d_indices) sycl::free(d_indices, q);
             if (d_sort_keys) sycl::free(d_sort_keys, q);
             if (d_counters) sycl::free(d_counters, q);
             size_t nc   = n + n / 2 + 1024;
             d_smk       = sycl::malloc_device<sfc_key>(nc, q); // Phase 5
+            d_smk_tmp   = sycl::malloc_device<sfc_key>(nc, q); // Phase 5
             d_indices   = sycl::malloc_device<size_t>(nc, q);   // Phase 5
             d_sort_keys = sycl::malloc_device<uint64_t>(nc, q); // Phase 5
             d_counters  = sycl::malloc_device<int>(nc, q);      // Phase 5
@@ -768,10 +768,14 @@ struct BvhScratch {
     }
 
     void free_all(sycl::queue &q) {
-        if (d_smk || d_indices || d_sort_keys || d_counters) q.wait();
+        if (d_smk || d_smk_tmp || d_indices || d_sort_keys || d_counters) q.wait();
         if (d_smk) {
             sycl::free(d_smk, q);
             d_smk = nullptr;
+        }
+        if (d_smk_tmp) {
+            sycl::free(d_smk_tmp, q);
+            d_smk_tmp = nullptr;
         }
         if (d_indices) {
             sycl::free(d_indices, q);
@@ -1886,6 +1890,192 @@ void self_knn_query_grouped_large_k(
     });
 }
 
+template <int _MAX_K_>
+inline void self_knn_query_scalar(
+    sycl::queue   &q,
+    const TreeSoA &tree,
+    const int     *query_leaf_ids,
+    int            num_queries,
+    int            k,
+    size_t        *dev_results,
+    dist_t        *dev_result_dists,
+    bool           exclude_self
+) {
+    if (num_queries <= 0) return;
+
+    const size_t   n            = tree.num_leaves;
+    const coord_t *p_min_x      = tree.min_x;
+    const coord_t *p_max_x      = tree.max_x;
+    const coord_t *p_min_y      = tree.min_y;
+    const coord_t *p_max_y      = tree.max_y;
+    const coord_t *p_min_z      = tree.min_z;
+    const coord_t *p_max_z      = tree.max_z;
+    const int     *p_left       = tree.left_child;
+    const int     *p_right      = tree.right_child;
+    const int     *p_orig_idx   = tree.orig_idx;
+    const int      num_internal = static_cast<int>(tree.num_internal);
+
+    const coord_t *leaf_x = tree.min_x + tree.num_internal;
+    const coord_t *leaf_y = tree.min_y + tree.num_internal;
+    const coord_t *leaf_z = tree.min_z + tree.num_internal;
+
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(num_queries)), [=](sycl::id<1> tid) {
+        const int q_slot        = static_cast<int>(tid[0]);
+        const int leaf_rank     = query_leaf_ids ? query_leaf_ids[q_slot] : q_slot;
+        const coord_t px        = leaf_x[leaf_rank];
+        const coord_t py        = leaf_y[leaf_rank];
+        const coord_t pz        = leaf_z[leaf_rank];
+        const int self_leaf_idx = leaf_rank + num_internal;
+
+        heap_dist_t h_dist[_MAX_K_];
+        int         h_idx[_MAX_K_];
+        int         count = 0;
+
+        auto swap_entries = [&](int a, int b) {
+            const heap_dist_t td = h_dist[a];
+            h_dist[a]            = h_dist[b];
+            h_dist[b]            = td;
+            const int ti         = h_idx[a];
+            h_idx[a]             = h_idx[b];
+            h_idx[b]             = ti;
+        };
+
+        auto sift_up = [&](int i) {
+            while (i > 0) {
+                const int p = (i - 1) >> 1;
+                if (h_dist[i] <= h_dist[p]) break;
+                swap_entries(i, p);
+                i = p;
+            }
+        };
+
+        auto sift_down = [&](int i, int size) {
+            while (true) {
+                int       largest = i;
+                const int l       = (i << 1) + 1;
+                const int r       = (i << 1) + 2;
+                if (l < size && h_dist[l] > h_dist[largest]) largest = l;
+                if (r < size && h_dist[r] > h_dist[largest]) largest = r;
+                if (largest == i) break;
+                swap_entries(i, largest);
+                i = largest;
+            }
+        };
+
+        auto push = [&](heap_dist_t d2, int id) {
+            if (count < k) {
+                h_dist[count] = d2;
+                h_idx[count]  = id;
+                sift_up(count);
+                ++count;
+            } else if (d2 < h_dist[0]) {
+                h_dist[0] = d2;
+                h_idx[0]  = id;
+                sift_down(0, k);
+            }
+        };
+
+        int stack[MAX_STACK_DEPTH];
+        int sp      = 0;
+        stack[sp++] = 0;
+
+        while (sp > 0) {
+            const int  node = stack[--sp];
+            const auto d2   = static_cast<heap_dist_t>(node_distance_sq(
+                px,
+                py,
+                pz,
+                p_min_x[node],
+                p_max_x[node],
+                p_min_y[node],
+                p_max_y[node],
+                p_min_z[node],
+                p_max_z[node]
+            ));
+            if (count >= k && d2 >= h_dist[0]) continue;
+
+            if (node >= static_cast<int>(n) - 1 && n > 1) {
+                if (!(exclude_self && node == self_leaf_idx)) {
+#ifdef RETURN_ORIG_INDICES
+                    push(d2, p_orig_idx[node]);
+#else
+                    push(d2, node - static_cast<int>(n - 1));
+#endif
+                }
+            } else if (n == 1) {
+                if (!exclude_self) {
+#ifdef RETURN_ORIG_INDICES
+                    push(d2, p_orig_idx[0]);
+#else
+                    push(d2, 0);
+#endif
+                }
+            } else {
+                const int  l   = p_left[node];
+                const int  r   = p_right[node];
+                const auto ld2 = static_cast<heap_dist_t>(node_distance_sq(
+                    px,
+                    py,
+                    pz,
+                    p_min_x[l],
+                    p_max_x[l],
+                    p_min_y[l],
+                    p_max_y[l],
+                    p_min_z[l],
+                    p_max_z[l]
+                ));
+                const auto rd2 = static_cast<heap_dist_t>(node_distance_sq(
+                    px,
+                    py,
+                    pz,
+                    p_min_x[r],
+                    p_max_x[r],
+                    p_min_y[r],
+                    p_max_y[r],
+                    p_min_z[r],
+                    p_max_z[r]
+                ));
+                const bool go_l = (count < k || ld2 < h_dist[0]);
+                const bool go_r = (count < k || rd2 < h_dist[0]);
+                if (sp < MAX_STACK_DEPTH - 2) {
+                    if (go_l && go_r) {
+                        if (ld2 <= rd2) {
+                            stack[sp++] = r;
+                            stack[sp++] = l;
+                        } else {
+                            stack[sp++] = l;
+                            stack[sp++] = r;
+                        }
+                    } else if (go_l) {
+                        stack[sp++] = l;
+                    } else if (go_r) {
+                        stack[sp++] = r;
+                    }
+                }
+            }
+        }
+
+        const int original_count = count;
+        int       heap_size      = count;
+        while (heap_size > 1) {
+            swap_entries(0, heap_size - 1);
+            --heap_size;
+            sift_down(0, heap_size);
+        }
+
+        const size_t offset = static_cast<size_t>(q_slot) * static_cast<size_t>(k);
+        for (int i = 0; i < k; ++i) {
+            if (i < original_count && h_idx[i] >= 0) {
+                dev_results[offset + i]      = static_cast<size_t>(h_idx[i]);
+                dev_result_dists[offset + i] = static_cast<dist_t>(h_dist[i]);
+            } else {
+                dev_results[offset + i]      = static_cast<size_t>(-1);
+                dev_result_dists[offset + i] = type_identity_max<dist_t>();
+            }
+        }
+    });
+}
+
 /**
  * @brief Returns the device's native sub-group size (warp/wavefront/SIMD width).
  *
@@ -1968,7 +2158,7 @@ inline void dispatch_self_knn_grouped_small_k(
     }
 #elif defined(VORONEX_SYCL_TARGET_OMP_ACPP) || defined(VORONEX_SYCL_TARGET_NATIVE_CPU)
     (void)w;
-    self_knn_query_grouped_small_k<_MAX_K_, 8>(
+    self_knn_query_scalar<_MAX_K_>(
         q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
     );
 #else
@@ -2052,7 +2242,7 @@ inline void dispatch_self_knn_grouped_large_k(
     }
 #elif defined(VORONEX_SYCL_TARGET_OMP_ACPP) || defined(VORONEX_SYCL_TARGET_NATIVE_CPU)
     (void)w;
-    self_knn_query_grouped_large_k<_MAX_K_, 8>(
+    self_knn_query_scalar<_MAX_K_>(
         q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
     );
 #else
@@ -2364,31 +2554,28 @@ inline void build_bvh(
     size_t *d_indices = scratch.d_indices;
     q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) { d_indices[idx] = idx[0]; });
 
-    // 4. Single-Pass Full GPU Sort using oneDPL
+    // 4. Single-Pass Full GPU Sort
 #if (3 * BITS_PER_DIMENSION) <= 64
     uint64_t *d_sort_keys = scratch.d_sort_keys;
     sfc_key  *d_smk_ptr   = d_smk;
+    sfc_key  *d_smk_tmp   = scratch.d_smk_tmp;
     q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
         size_t i       = idx[0];
         d_sort_keys[i] = to_sort_key(d_smk_ptr[i]);
     });
-
-    auto zip2_begin = oneapi::dpl::make_zip_iterator(d_sort_keys, d_smk, d_indices);
-    auto zip2_end   = zip2_begin + n;
-    oneapi::dpl::sort(
-        oneapi::dpl::execution::make_device_policy(q), zip2_begin, zip2_end, [](auto a, auto b) {
-            return oneapi::dpl::get<0>(a) < oneapi::dpl::get<0>(b);
-        }
-    );
+    if (!q.is_in_order()) q.wait();
+    fasttree::alg::sort_by_key(q, d_sort_keys, d_indices, n);
+    if (!q.is_in_order()) q.wait();
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        d_smk_tmp[i]   = d_smk_ptr[d_indices[i]];
+    });
+    if (!q.is_in_order()) q.wait();
+    q.memcpy(d_smk, d_smk_tmp, n * sizeof(sfc_key));
     q.wait();
 #else
-    auto policy    = oneapi::dpl::execution::make_device_policy(q);
-    auto zip_begin = oneapi::dpl::make_zip_iterator(d_smk, d_indices);
-    auto zip_end   = zip_begin + n;
-
-    oneapi::dpl::sort(policy, zip_begin, zip_end, [](auto a, auto b) {
-        return oneapi::dpl::get<0>(a) < oneapi::dpl::get<0>(b);
-    });
+    if (!q.is_in_order()) q.wait();
+    fasttree::alg::sort_by_key(q, d_smk, d_indices, n);
     q.wait();
 #endif
 
