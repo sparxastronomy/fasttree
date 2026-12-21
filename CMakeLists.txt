@@ -181,30 +181,29 @@ target_compile_options(fasttree.exe PRIVATE -O2)
 
 # Target GPU Option
 set(TARGET_GPU "" CACHE STRING "Target GPU architecture: nvidia, amd, or empty for CPU")
+set(ACPP_TARGETS "" CACHE STRING "AdaptiveCpp --acpp-targets override (default: omp.accelerated on CPU; e.g. generic, cuda:sm_80, hip:gfx90a)")
 set(GPU_SYCL_FLAGS "")
 set(USER_FLAG "" CACHE STRING "User-defined flags for the compiler")
-if(TARGET_GPU STREQUAL "nvidia")
-    if(CMAKE_CXX_COMPILER MATCHES "(^|.*/)?acpp$")
-        set(GPU_SYCL_FLAGS "--acpp-targets=cuda.explicit-multipass")
+if(CMAKE_CXX_COMPILER MATCHES "(^|.*/)?acpp$")
+    if(ACPP_TARGETS)
+        set(_acpp_targets "${ACPP_TARGETS}")
+    elseif(TARGET_GPU STREQUAL "nvidia")
+        set(_acpp_targets "cuda.explicit-multipass")
+    elseif(TARGET_GPU STREQUAL "amd")
+        set(_acpp_targets "hip.explicit-multipass")
     else()
-        set(GPU_SYCL_FLAGS "-fsycl;-fsycl-targets=nvptx64-nvidia-cuda;-Xsycl-target-backend=nvptx64-nvidia-cuda;--cuda-gpu-arch=sm_80")
+        set(_acpp_targets "omp.accelerated")
     endif()
+    set(GPU_SYCL_FLAGS "--acpp-targets=${_acpp_targets}")
+elseif(TARGET_GPU STREQUAL "nvidia")
+    set(GPU_SYCL_FLAGS "-fsycl;-fsycl-targets=nvptx64-nvidia-cuda;-Xsycl-target-backend=nvptx64-nvidia-cuda;--cuda-gpu-arch=sm_80")
 elseif(TARGET_GPU STREQUAL "amd")
-    if(CMAKE_CXX_COMPILER MATCHES "(^|.*/)?acpp$")
-        set(GPU_SYCL_FLAGS "--acpp-targets=hip.explicit-multipass")
-    else()
-        set(GPU_SYCL_FLAGS "-fsycl;-fsycl-targets=amdgcn-amd-amdhsa")
-    endif()
+    set(GPU_SYCL_FLAGS "-fsycl;-fsycl-targets=amdgcn-amd-amdhsa")
 else()
     # Official Intel oneAPI Compiler (icpx) uses production-grade CPU runtime (OpenCL + TBB) via default -fsycl
     if(CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
         set(GPU_SYCL_FLAGS "-fsycl")
 
-    # AdaptiveCpp is SYCL-compatible by default; do not add -fsycl
-    # any extra flags must be passed by the user in USER_FLAG
-    elseif(CMAKE_CXX_COMPILER MATCHES "(^|.*/)?acpp$")
-        set(GPU_SYCL_FLAGS "--acpp-targets=omp.accelerated")
-    
     # Custom LLVM compiler uses native_cpu for CPU runs
     else()
         set(GPU_SYCL_FLAGS "-fsycl;-fsycl-targets=native_cpu")

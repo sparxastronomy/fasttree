@@ -1577,6 +1577,10 @@ void self_knn_query_grouped_small_k(
 #if defined(VORONEX_SYCL_TARGET_OMP_ACPP) || defined(VORONEX_SYCL_TARGET_NATIVE_CPU)
             [=](sycl::nd_item<1> item) {
                 int             lane   = static_cast<int>(item.get_local_id(0));
+#elif defined(__ACPP__) || defined(__HIPSYCL__)
+            [=](sycl::nd_item<1> item) {
+                sycl::sub_group sg     = item.get_sub_group();
+                int             lane   = static_cast<int>(item.get_local_id(0));
 #else
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP)]] {
                 sycl::sub_group sg     = item.get_sub_group();
@@ -1758,6 +1762,10 @@ void self_knn_query_grouped_large_k(
             sycl::nd_range<1>(num_groups * WARP, WARP),
 #if defined(VORONEX_SYCL_TARGET_OMP_ACPP) || defined(VORONEX_SYCL_TARGET_NATIVE_CPU)
             [=](sycl::nd_item<1> item) {
+                int             lane   = static_cast<int>(item.get_local_id(0));
+#elif defined(__ACPP__) || defined(__HIPSYCL__)
+            [=](sycl::nd_item<1> item) {
+                sycl::sub_group sg     = item.get_sub_group();
                 int             lane   = static_cast<int>(item.get_local_id(0));
 #else
             [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(WARP)]] {
@@ -2162,6 +2170,15 @@ inline void dispatch_self_knn_grouped_small_k(
         q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
     );
 #else
+#if defined(__ACPP__) || defined(__HIPSYCL__)
+    if (q.get_device().is_cpu()) {
+        (void)w;
+        self_knn_query_scalar<_MAX_K_>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+        return;
+    }
+#endif
     switch (w) {
     case 4:
         self_knn_query_grouped_small_k<_MAX_K_, 4>(
@@ -2246,6 +2263,15 @@ inline void dispatch_self_knn_grouped_large_k(
         q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
     );
 #else
+#if defined(__ACPP__) || defined(__HIPSYCL__)
+    if (q.get_device().is_cpu()) {
+        (void)w;
+        self_knn_query_scalar<_MAX_K_>(
+            q, tree, query_leaf_ids, num_queries, k, dev_results, dev_result_dists, exclude_self
+        );
+        return;
+    }
+#endif
     switch (w) {
     case 4:
         self_knn_query_grouped_large_k<_MAX_K_, 4>(
