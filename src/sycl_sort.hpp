@@ -9,7 +9,13 @@
  *   Decouples `hlbvh.hpp`, `domain_decomposition.hpp`, and `voronex::alg` from direct
  *   `oneapi::dpl` calls so code compiles cleanly on both Intel DPC++ (`icpx`) and
  *   AdaptiveCpp (`acpp`).
- *   - Under Intel DPC++: delegates directly to `oneapi::dpl::sort` / `sort_by_key`.
+ *   - Under Intel DPC++: on NVIDIA CUDA (`ext_oneapi_cuda`), dispatches supported
+ *     arithmetic keys and multi-word `fasttree::sfc_key` structs to CUDA CUB's
+ *     8-bit OneSweep `DeviceRadixSort` via weak `extern "C"` hooks (linked from
+ *     `libvoronex_cuda_sort.so`). Falls back cleanly on CPU/Intel/AMD/standalone builds
+ *     to `oneapi::dpl::sort` / `sort_by_key` / `stable_sort_by_key` (and LSD word-by-word
+ *     `oneapi::dpl::stable_sort_by_key` passes for multi-word `sfc_key` to stay on the
+ *     radix-sort path and avoid `oneDPL`'s NVPTX merge-sort deadlock on `sm_80`).
  *   - Under AdaptiveCpp: dispatches integral keys to `cub::DeviceRadixSort` on CUDA or
  *     `rocprim::radix_sort_*` on ROCm/HIP when available; otherwise executes a portable,
  *     stable SYCL 8-bit LSD radix sort (histogram -> `hipsycl::algorithms::exclusive_scan`
@@ -19,6 +25,13 @@
 
 #include <sycl/sycl.hpp>
 
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
+#include <utility>
+
 #if !defined(__ACPP__) && !defined(__HIPSYCL__)
 #include <oneapi/dpl/algorithm>
 #include <oneapi/dpl/execution>
@@ -27,11 +40,8 @@
 #include <hipSYCL/algorithms/numeric.hpp>
 #include <hipSYCL/algorithms/util/allocation_cache.hpp>
 #include <algorithm>
-#include <cstddef>
-#include <cstdint>
 #include <functional>
 #include <limits>
-#include <type_traits>
 
 #if defined(__ACPP_ENABLE_CUDA_TARGET__) && __has_include(<cub/device/device_radix_sort.cuh>)
 #include <cub/device/device_radix_sort.cuh>
@@ -46,32 +56,7 @@
 
 namespace fasttree::alg {
 
-#if !defined(__ACPP__) && !defined(__HIPSYCL__)
-
-template <typename KeyT>
-inline void sort_keys(sycl::queue &q, KeyT *keys, size_t n) {
-    if (n <= 1) return;
-    auto policy = oneapi::dpl::execution::make_device_policy(q);
-    oneapi::dpl::sort(policy, keys, keys + n);
-}
-
-template <typename KeyT, typename ValT>
-inline void sort_by_key(sycl::queue &q, KeyT *keys, ValT *vals, size_t n) {
-    if (n <= 1) return;
-    auto policy = oneapi::dpl::execution::make_device_policy(q);
-    oneapi::dpl::sort_by_key(policy, keys, keys + n, vals);
-}
-
-#else // AdaptiveCpp / hipSYCL backend
-
 namespace detail {
-
-inline hipsycl::algorithms::util::allocation_cache &acpp_sort_cache() {
-    static hipsycl::algorithms::util::allocation_cache cache{
-        hipsycl::algorithms::util::allocation_type::device
-    };
-    return cache;
-}
 
 template <typename T>
 concept HasLoHiWord = requires(const T &w) {
@@ -85,6 +70,523 @@ concept MultiWordSfcKey = requires(const T &k) {
     k.is;
     k.ls;
 };
+
+} // namespace detail
+
+#if !defined(__ACPP__) && !defined(__HIPSYCL__)
+
+#if defined(SYCL_EXT_ONEAPI_BACKEND_CUDA) && !defined(__SYCL_DEVICE_ONLY__) &&                     \
+    (defined(__GNUC__) || defined(__clang__))
+#define FASTTREE_DPCPP_HAS_CUDA_CUB_HOOK 1
+extern "C" {
+__attribute__((weak)) int
+fasttree_cuda_cub_sort_pairs_i32_u64(int dev_id, int32_t *keys, uint64_t *vals, size_t n);
+__attribute__((weak)) int
+fasttree_cuda_cub_sort_pairs_u32_u64(int dev_id, uint32_t *keys, uint64_t *vals, size_t n);
+__attribute__((weak)) int
+fasttree_cuda_cub_sort_pairs_u64_i32(int dev_id, uint64_t *keys, int32_t *vals, size_t n);
+__attribute__((weak)) int
+fasttree_cuda_cub_sort_pairs_u64_f64(int dev_id, uint64_t *keys, double *vals, size_t n);
+__attribute__((weak)) int
+fasttree_cuda_cub_sort_pairs_u64_u64(int dev_id, uint64_t *keys, uint64_t *vals, size_t n);
+__attribute__((weak)) int
+fasttree_cuda_cub_sort_pairs_i64_f64(int dev_id, int64_t *keys, double *vals, size_t n);
+__attribute__((weak)) int fasttree_cuda_cub_sort_pairs_sfc64_u64(
+    int dev_id, void *keys, uint64_t *vals, size_t n, int end_bit
+);
+__attribute__((weak)) int fasttree_cuda_cub_sort_pairs_sfc64_f64(
+    int dev_id, void *keys, double *vals, size_t n, int end_bit
+);
+__attribute__((weak)) int fasttree_cuda_cub_sort_pairs_sfc64_i32(
+    int dev_id, void *keys, int32_t *vals, size_t n, int end_bit
+);
+__attribute__((weak)) int fasttree_cuda_cub_sort_pairs_sfc32_u64(
+    int dev_id, void *keys, uint64_t *vals, size_t n, int end_bit
+);
+__attribute__((weak)) int fasttree_cuda_cub_sort_keys_u64(int dev_id, uint64_t *keys, size_t n);
+__attribute__((weak)) int
+fasttree_cuda_cub_sort_keys_sfc64(int dev_id, void *keys, size_t n, int end_bit);
+__attribute__((weak)) int
+fasttree_cuda_cub_sort_keys_sfc32(int dev_id, void *keys, size_t n, int end_bit);
+} // extern "C"
+#endif
+
+namespace detail {
+
+inline void check_cub_rc(int rc, const char *op) {
+    if (rc != 0) {
+        throw std::runtime_error(
+            std::string("CUB DeviceRadixSort failed in ") + op + " (cudaError=" +
+            std::to_string(rc) + ")"
+        );
+    }
+}
+
+template <typename KeyT, typename ValT>
+inline bool try_dpcpp_cuda_cub_sort_pairs(sycl::queue &q, KeyT *keys, ValT *vals, size_t n) {
+#if defined(FASTTREE_DPCPP_HAS_CUDA_CUB_HOOK)
+    if (q.get_backend() != sycl::backend::ext_oneapi_cuda) return false;
+    const int dev_id =
+        static_cast<int>(sycl::get_native<sycl::backend::ext_oneapi_cuda>(q.get_device()));
+
+    // Defense-in-depth: never hand raw pageable host pointers (std::vector::data()) to CUB.
+    const bool k_host = (sycl::get_pointer_type(keys, q.get_context()) == sycl::usm::alloc::unknown);
+    const bool v_host = (sycl::get_pointer_type(vals, q.get_context()) == sycl::usm::alloc::unknown);
+    KeyT      *d_keys = keys;
+    ValT      *d_vals = vals;
+    if (k_host || v_host) {
+        q.wait();
+        if (k_host) {
+            d_keys = sycl::malloc_device<KeyT>(n, q);
+            q.copy(keys, d_keys, n);
+        }
+        if (v_host) {
+            d_vals = sycl::malloc_device<ValT>(n, q);
+            q.copy(vals, d_vals, n);
+        }
+        q.wait();
+    }
+    auto finish = [&](bool ok) {
+        if (k_host) {
+            if (ok) q.copy(d_keys, keys, n).wait();
+            sycl::free(d_keys, q);
+        }
+        if (v_host) {
+            if (ok) q.copy(d_vals, vals, n).wait();
+            sycl::free(d_vals, q);
+        }
+        return ok;
+    };
+
+    if constexpr (std::is_integral_v<KeyT> && std::is_signed_v<KeyT> && sizeof(KeyT) == 4 &&
+                  std::is_integral_v<ValT> && std::is_unsigned_v<ValT> && sizeof(ValT) == 8) {
+        if (fasttree_cuda_cub_sort_pairs_i32_u64) {
+            q.wait();
+            check_cub_rc(
+                fasttree_cuda_cub_sort_pairs_i32_u64(
+                    dev_id, reinterpret_cast<int32_t *>(d_keys), reinterpret_cast<uint64_t *>(d_vals), n
+                ),
+                "pairs_i32_u64"
+            );
+            return finish(true);
+        }
+    } else if constexpr (std::is_integral_v<KeyT> && std::is_unsigned_v<KeyT> && sizeof(KeyT) == 4 &&
+                         std::is_integral_v<ValT> && std::is_unsigned_v<ValT> &&
+                         sizeof(ValT) == 8) {
+        if (fasttree_cuda_cub_sort_pairs_u32_u64) {
+            q.wait();
+            check_cub_rc(
+                fasttree_cuda_cub_sort_pairs_u32_u64(
+                    dev_id,
+                    reinterpret_cast<uint32_t *>(d_keys),
+                    reinterpret_cast<uint64_t *>(d_vals),
+                    n
+                ),
+                "pairs_u32_u64"
+            );
+            return finish(true);
+        }
+    } else if constexpr (std::is_integral_v<KeyT> && std::is_unsigned_v<KeyT> && sizeof(KeyT) == 8 &&
+                         std::is_integral_v<ValT> && std::is_signed_v<ValT> && sizeof(ValT) == 4) {
+        if (fasttree_cuda_cub_sort_pairs_u64_i32) {
+            q.wait();
+            check_cub_rc(
+                fasttree_cuda_cub_sort_pairs_u64_i32(
+                    dev_id, reinterpret_cast<uint64_t *>(d_keys), reinterpret_cast<int32_t *>(d_vals), n
+                ),
+                "pairs_u64_i32"
+            );
+            return finish(true);
+        }
+    } else if constexpr (std::is_integral_v<KeyT> && std::is_unsigned_v<KeyT> && sizeof(KeyT) == 8 &&
+                         std::is_same_v<ValT, double>) {
+        if (fasttree_cuda_cub_sort_pairs_u64_f64) {
+            q.wait();
+            check_cub_rc(
+                fasttree_cuda_cub_sort_pairs_u64_f64(
+                    dev_id, reinterpret_cast<uint64_t *>(d_keys), d_vals, n
+                ),
+                "pairs_u64_f64"
+            );
+            return finish(true);
+        }
+    } else if constexpr (std::is_integral_v<KeyT> && std::is_unsigned_v<KeyT> && sizeof(KeyT) == 8 &&
+                         std::is_integral_v<ValT> && std::is_unsigned_v<ValT> &&
+                         sizeof(ValT) == 8) {
+        if (fasttree_cuda_cub_sort_pairs_u64_u64) {
+            q.wait();
+            check_cub_rc(
+                fasttree_cuda_cub_sort_pairs_u64_u64(
+                    dev_id,
+                    reinterpret_cast<uint64_t *>(d_keys),
+                    reinterpret_cast<uint64_t *>(d_vals),
+                    n
+                ),
+                "pairs_u64_u64"
+            );
+            return finish(true);
+        }
+    } else if constexpr (std::is_integral_v<KeyT> && std::is_signed_v<KeyT> && sizeof(KeyT) == 8 &&
+                         std::is_same_v<ValT, double>) {
+        if (fasttree_cuda_cub_sort_pairs_i64_f64) {
+            q.wait();
+            check_cub_rc(
+                fasttree_cuda_cub_sort_pairs_i64_f64(
+                    dev_id, reinterpret_cast<int64_t *>(d_keys), d_vals, n
+                ),
+                "pairs_i64_f64"
+            );
+            return finish(true);
+        }
+    } else if constexpr (MultiWordSfcKey<KeyT>) {
+        using WordT = std::decay_t<decltype(std::declval<const KeyT &>().ls)>;
+        if constexpr (std::is_integral_v<WordT> && std::is_unsigned_v<WordT> &&
+                      sizeof(WordT) == 8 && sizeof(KeyT) == 24 && std::is_standard_layout_v<KeyT>) {
+#if defined(BITS_PER_DIMENSION) && defined(POSITIONS_IN_64BIT)
+            constexpr int end_bit = 3 * BITS_PER_DIMENSION;
+#elif defined(POSITIONS_IN_64BIT)
+            constexpr int end_bit = 126;
+#else
+            constexpr int end_bit = 192;
+#endif
+            if constexpr (std::is_integral_v<ValT> && std::is_unsigned_v<ValT> &&
+                          sizeof(ValT) == 8) {
+                if (fasttree_cuda_cub_sort_pairs_sfc64_u64) {
+                    q.wait();
+                    check_cub_rc(
+                        fasttree_cuda_cub_sort_pairs_sfc64_u64(
+                            dev_id, d_keys, reinterpret_cast<uint64_t *>(d_vals), n, end_bit
+                        ),
+                        "pairs_sfc64_u64"
+                    );
+                    return finish(true);
+                }
+            } else if constexpr (std::is_same_v<ValT, double>) {
+                if (fasttree_cuda_cub_sort_pairs_sfc64_f64) {
+                    q.wait();
+                    check_cub_rc(
+                        fasttree_cuda_cub_sort_pairs_sfc64_f64(dev_id, d_keys, d_vals, n, end_bit),
+                        "pairs_sfc64_f64"
+                    );
+                    return finish(true);
+                }
+            } else if constexpr (std::is_integral_v<ValT> && std::is_signed_v<ValT> &&
+                                 sizeof(ValT) == 4) {
+                if (fasttree_cuda_cub_sort_pairs_sfc64_i32) {
+                    q.wait();
+                    check_cub_rc(
+                        fasttree_cuda_cub_sort_pairs_sfc64_i32(
+                            dev_id, d_keys, reinterpret_cast<int32_t *>(d_vals), n, end_bit
+                        ),
+                        "pairs_sfc64_i32"
+                    );
+                    return finish(true);
+                }
+            }
+        } else if constexpr (std::is_integral_v<WordT> && std::is_unsigned_v<WordT> &&
+                             sizeof(WordT) == 4 && sizeof(KeyT) == 12 &&
+                             std::is_standard_layout_v<KeyT>) {
+#if defined(BITS_PER_DIMENSION) && defined(POSITIONS_IN_32BIT)
+            constexpr int end_bit = 3 * BITS_PER_DIMENSION;
+#elif defined(POSITIONS_IN_32BIT)
+            constexpr int end_bit = 63;
+#else
+            constexpr int end_bit = 96;
+#endif
+            if constexpr (std::is_integral_v<ValT> && std::is_unsigned_v<ValT> &&
+                          sizeof(ValT) == 8) {
+                if (fasttree_cuda_cub_sort_pairs_sfc32_u64) {
+                    q.wait();
+                    check_cub_rc(
+                        fasttree_cuda_cub_sort_pairs_sfc32_u64(
+                            dev_id, d_keys, reinterpret_cast<uint64_t *>(d_vals), n, end_bit
+                        ),
+                        "pairs_sfc32_u64"
+                    );
+                    return finish(true);
+                }
+            }
+        }
+    }
+    return finish(false);
+#else
+    (void)q;
+    (void)keys;
+    (void)vals;
+    (void)n;
+    return false;
+#endif
+}
+
+template <typename KeyT>
+inline bool try_dpcpp_cuda_cub_sort_keys(sycl::queue &q, KeyT *keys, size_t n) {
+#if defined(FASTTREE_DPCPP_HAS_CUDA_CUB_HOOK)
+    if (q.get_backend() != sycl::backend::ext_oneapi_cuda) return false;
+    const int dev_id =
+        static_cast<int>(sycl::get_native<sycl::backend::ext_oneapi_cuda>(q.get_device()));
+
+    const bool k_host = (sycl::get_pointer_type(keys, q.get_context()) == sycl::usm::alloc::unknown);
+    KeyT      *d_keys = keys;
+    if (k_host) {
+        q.wait();
+        d_keys = sycl::malloc_device<KeyT>(n, q);
+        q.copy(keys, d_keys, n).wait();
+    }
+    auto finish = [&](bool ok) {
+        if (k_host) {
+            if (ok) q.copy(d_keys, keys, n).wait();
+            sycl::free(d_keys, q);
+        }
+        return ok;
+    };
+
+    if constexpr (std::is_integral_v<KeyT> && std::is_unsigned_v<KeyT> && sizeof(KeyT) == 8) {
+        if (fasttree_cuda_cub_sort_keys_u64) {
+            q.wait();
+            check_cub_rc(
+                fasttree_cuda_cub_sort_keys_u64(dev_id, reinterpret_cast<uint64_t *>(d_keys), n),
+                "keys_u64"
+            );
+            return finish(true);
+        }
+    } else if constexpr (MultiWordSfcKey<KeyT>) {
+        using WordT = std::decay_t<decltype(std::declval<const KeyT &>().ls)>;
+        if constexpr (std::is_integral_v<WordT> && std::is_unsigned_v<WordT> &&
+                      sizeof(WordT) == 8 && sizeof(KeyT) == 24 && std::is_standard_layout_v<KeyT>) {
+#if defined(BITS_PER_DIMENSION) && defined(POSITIONS_IN_64BIT)
+            constexpr int end_bit = 3 * BITS_PER_DIMENSION;
+#elif defined(POSITIONS_IN_64BIT)
+            constexpr int end_bit = 126;
+#else
+            constexpr int end_bit = 192;
+#endif
+            if (fasttree_cuda_cub_sort_keys_sfc64) {
+                q.wait();
+                check_cub_rc(
+                    fasttree_cuda_cub_sort_keys_sfc64(dev_id, d_keys, n, end_bit), "keys_sfc64"
+                );
+                return finish(true);
+            }
+        } else if constexpr (std::is_integral_v<WordT> && std::is_unsigned_v<WordT> &&
+                             sizeof(WordT) == 4 && sizeof(KeyT) == 12 &&
+                             std::is_standard_layout_v<KeyT>) {
+#if defined(BITS_PER_DIMENSION) && defined(POSITIONS_IN_32BIT)
+            constexpr int end_bit = 3 * BITS_PER_DIMENSION;
+#elif defined(POSITIONS_IN_32BIT)
+            constexpr int end_bit = 63;
+#else
+            constexpr int end_bit = 96;
+#endif
+            if (fasttree_cuda_cub_sort_keys_sfc32) {
+                q.wait();
+                check_cub_rc(
+                    fasttree_cuda_cub_sort_keys_sfc32(dev_id, d_keys, n, end_bit), "keys_sfc32"
+                );
+                return finish(true);
+            }
+        }
+    }
+    return finish(false);
+#else
+    (void)q;
+    (void)keys;
+    (void)n;
+    return false;
+#endif
+}
+
+constexpr size_t align_up_bytes(size_t offset, size_t alignment = 64) noexcept {
+    return (offset + alignment - 1) & ~(alignment - 1);
+}
+
+template <int Part, typename KeyT, typename RadixT>
+inline RadixT extract_sfc_part(const KeyT &k) noexcept {
+    using WordT = std::decay_t<decltype(k.ls)>;
+    if constexpr (HasLoHiWord<WordT>) {
+        if constexpr (Part == 0) return static_cast<RadixT>(k.ls.lo);
+        else if constexpr (Part == 1) return static_cast<RadixT>(k.ls.hi);
+        else if constexpr (Part == 2) return static_cast<RadixT>(k.is.lo);
+        else if constexpr (Part == 3) return static_cast<RadixT>(k.is.hi);
+        else if constexpr (Part == 4) return static_cast<RadixT>(k.hs.lo);
+        else return static_cast<RadixT>(k.hs.hi);
+    } else {
+        if constexpr (Part == 0) return static_cast<RadixT>(k.ls);
+        else if constexpr (Part == 1) return static_cast<RadixT>(k.is);
+        else return static_cast<RadixT>(k.hs);
+    }
+}
+
+template <typename KeyT>
+inline bool sfc_hs_nonzero(const KeyT &k) noexcept {
+    using WordT = std::decay_t<decltype(k.ls)>;
+    if constexpr (HasLoHiWord<WordT>) {
+        return (k.hs.lo != 0) || (k.hs.hi != 0);
+    } else {
+        return k.hs != WordT{0};
+    }
+}
+
+template <int Part, typename KeyT, typename RadixT>
+inline void dpcpp_sfc_radix_pass(
+    sycl::queue &q, const KeyT *keys, RadixT *d_word, size_t *d_perm, size_t n
+) {
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        d_word[i]      = extract_sfc_part<Part, KeyT, RadixT>(keys[d_perm[i]]);
+    });
+    if (!q.is_in_order()) q.wait();
+    auto policy = oneapi::dpl::execution::make_device_policy(q);
+    oneapi::dpl::stable_sort_by_key(policy, d_word, d_word + n, d_perm);
+}
+
+/**
+ * @brief LSD word-by-word radix sort for multi-word `sfc_key` under DPC++.
+ *
+ * Each pass extracts a native unsigned word (`uint32_t` or `uint64_t`) into `d_word`
+ * and runs `oneapi::dpl::stable_sort_by_key` on `(d_word, d_perm)`, which dispatches
+ * directly to `oneDPL`'s `__parallel_radix_sort` instead of `__stable_sort_with_projection`.
+ * Skips the `hs` pass(es) automatically when all `hs` words are zero (e.g. 64-bit mode).
+ */
+template <bool HasVals, typename KeyT, typename ValT>
+inline void dpcpp_radix_sort_sfc(sycl::queue &q, KeyT *keys, ValT *vals, size_t n) {
+    if (n <= 1) return;
+    if (!q.is_in_order()) q.wait();
+
+    using WordT  = std::decay_t<decltype(std::declval<const KeyT &>().ls)>;
+    using RadixT = std::conditional_t<HasLoHiWord<WordT>, uint64_t, WordT>;
+    static_assert(
+        std::is_integral_v<RadixT> && std::is_unsigned_v<RadixT>,
+        "Multi-word sfc_key words must be unsigned integral types (or {lo, hi} of uint64_t)"
+    );
+
+    const size_t off_word     = 0;
+    const size_t off_perm     = align_up_bytes(off_word + n * sizeof(RadixT));
+    const size_t off_keys_tmp = align_up_bytes(off_perm + n * sizeof(size_t));
+    size_t       off_end      = off_keys_tmp + n * sizeof(KeyT);
+    size_t       off_vals_tmp = 0;
+    if constexpr (HasVals) {
+        off_vals_tmp = align_up_bytes(off_end);
+        off_end      = off_vals_tmp + n * sizeof(ValT);
+    }
+    const size_t off_has_hs = align_up_bytes(off_end);
+    const size_t total_sz   = off_has_hs + sizeof(uint32_t);
+
+    std::byte *d_slab     = sycl::malloc_device<std::byte>(total_sz, q);
+    auto      *d_word     = reinterpret_cast<RadixT *>(d_slab + off_word);
+    auto      *d_perm     = reinterpret_cast<size_t *>(d_slab + off_perm);
+    auto      *d_keys_tmp = reinterpret_cast<KeyT *>(d_slab + off_keys_tmp);
+    ValT      *d_vals_tmp = nullptr;
+    if constexpr (HasVals) {
+        d_vals_tmp = reinterpret_cast<ValT *>(d_slab + off_vals_tmp);
+    }
+    auto *d_has_hs = reinterpret_cast<uint32_t *>(d_slab + off_has_hs);
+
+    q.memset(d_has_hs, 0, sizeof(uint32_t));
+    if (!q.is_in_order()) q.wait();
+
+    // Pass 0: initialize permutation, extract least-significant word, and detect nonzero hs.
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        d_perm[i]      = i;
+        d_word[i]      = extract_sfc_part<0, KeyT, RadixT>(keys[i]);
+        if (sfc_hs_nonzero(keys[i])) {
+            sycl::atomic_ref<
+                uint32_t,
+                sycl::memory_order::relaxed,
+                sycl::memory_scope::device,
+                sycl::access::address_space::global_space>(*d_has_hs)
+                .store(1u);
+        }
+    });
+
+    uint32_t h_has_hs = 0;
+    if (!q.is_in_order()) q.wait();
+    q.memcpy(&h_has_hs, d_has_hs, sizeof(uint32_t)).wait();
+
+    auto policy = oneapi::dpl::execution::make_device_policy(q);
+    oneapi::dpl::stable_sort_by_key(policy, d_word, d_word + n, d_perm);
+
+    if constexpr (HasLoHiWord<WordT>) {
+        dpcpp_sfc_radix_pass<1>(q, keys, d_word, d_perm, n); // ls.hi
+        dpcpp_sfc_radix_pass<2>(q, keys, d_word, d_perm, n); // is.lo
+        dpcpp_sfc_radix_pass<3>(q, keys, d_word, d_perm, n); // is.hi
+        if (h_has_hs != 0) {
+            dpcpp_sfc_radix_pass<4>(q, keys, d_word, d_perm, n); // hs.lo
+            dpcpp_sfc_radix_pass<5>(q, keys, d_word, d_perm, n); // hs.hi
+        }
+    } else {
+        dpcpp_sfc_radix_pass<1>(q, keys, d_word, d_perm, n); // is
+        if (h_has_hs != 0) {
+            dpcpp_sfc_radix_pass<2>(q, keys, d_word, d_perm, n); // hs
+        }
+    }
+
+    q.parallel_for(sycl::range<1>(n), [=](sycl::id<1> idx) {
+        const size_t i = idx[0];
+        const size_t p = d_perm[i];
+        d_keys_tmp[i]  = keys[p];
+        if constexpr (HasVals) d_vals_tmp[i] = vals[p];
+    });
+    if (!q.is_in_order()) q.wait();
+    q.memcpy(keys, d_keys_tmp, n * sizeof(KeyT));
+    if constexpr (HasVals) {
+        q.memcpy(vals, d_vals_tmp, n * sizeof(ValT));
+    }
+    q.wait();
+    sycl::free(d_slab, q);
+}
+
+} // namespace detail
+
+template <typename KeyT>
+inline void sort_keys(sycl::queue &q, KeyT *keys, size_t n) {
+    if (n <= 1) return;
+    if (detail::try_dpcpp_cuda_cub_sort_keys(q, keys, n)) return;
+    if constexpr (detail::MultiWordSfcKey<KeyT>) {
+        detail::dpcpp_radix_sort_sfc<false, KeyT, uint8_t>(q, keys, nullptr, n);
+    } else {
+        if (!q.is_in_order()) q.wait();
+        auto policy = oneapi::dpl::execution::make_device_policy(q);
+        oneapi::dpl::sort(policy, keys, keys + n);
+    }
+}
+
+template <typename KeyT, typename ValT>
+inline void sort_by_key(sycl::queue &q, KeyT *keys, ValT *vals, size_t n) {
+    if (n <= 1) return;
+    if (detail::try_dpcpp_cuda_cub_sort_pairs(q, keys, vals, n)) return;
+    if constexpr (detail::MultiWordSfcKey<KeyT>) {
+        detail::dpcpp_radix_sort_sfc<true>(q, keys, vals, n);
+    } else {
+        if (!q.is_in_order()) q.wait();
+        auto policy = oneapi::dpl::execution::make_device_policy(q);
+        oneapi::dpl::sort_by_key(policy, keys, keys + n, vals);
+    }
+}
+
+template <typename KeyT, typename ValT>
+inline void stable_sort_by_key(sycl::queue &q, KeyT *keys, ValT *vals, size_t n) {
+    if (n <= 1) return;
+    if (detail::try_dpcpp_cuda_cub_sort_pairs(q, keys, vals, n)) return;
+    if constexpr (detail::MultiWordSfcKey<KeyT>) {
+        detail::dpcpp_radix_sort_sfc<true>(q, keys, vals, n);
+    } else {
+        if (!q.is_in_order()) q.wait();
+        auto policy = oneapi::dpl::execution::make_device_policy(q);
+        oneapi::dpl::stable_sort_by_key(policy, keys, keys + n, vals);
+    }
+}
+
+#else // AdaptiveCpp / hipSYCL backend
+
+namespace detail {
+
+inline hipsycl::algorithms::util::allocation_cache &acpp_sort_cache() {
+    static hipsycl::algorithms::util::allocation_cache cache{
+        hipsycl::algorithms::util::allocation_type::device
+    };
+    return cache;
+}
 
 template <typename KeyT, typename Enable = void>
 struct RadixKeyTraits {
@@ -342,6 +844,11 @@ inline void sort_by_key(sycl::queue &q, KeyT *keys, ValT *vals, size_t n) {
         q.memcpy(vals, dv, n * sizeof(ValT));
         q.wait();
     }
+}
+
+template <typename KeyT, typename ValT>
+inline void stable_sort_by_key(sycl::queue &q, KeyT *keys, ValT *vals, size_t n) {
+    sort_by_key(q, keys, vals, n);
 }
 
 #endif // !defined(__ACPP__) && !defined(__HIPSYCL__)

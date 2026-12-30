@@ -2571,10 +2571,20 @@ inline void build_bvh(
         bbox       = &local_bbox;
     }
 
-    // 2. SFC key array on device (pool/scratch or provided)
-    bool     key_owner = (key == nullptr);
-    sfc_key *d_smk     = key_owner ? scratch.d_smk : key;
-    if (key_owner) { sfc_encode(q, dev_pos_x, dev_pos_y, dev_pos_z, n, d_smk, *bbox); }
+    // 2. SFC key array on device (pool/scratch or provided; stage host vectors to scratch.d_smk)
+    bool     key_owner      = (key == nullptr);
+    bool     key_host_stage = false;
+    sfc_key *d_smk          = nullptr;
+    if (key_owner) {
+        d_smk = scratch.d_smk;
+        sfc_encode(q, dev_pos_x, dev_pos_y, dev_pos_z, n, d_smk, *bbox);
+    } else if (sycl::get_pointer_type(key, q.get_context()) == sycl::usm::alloc::unknown) {
+        d_smk = scratch.d_smk;
+        q.copy(key, d_smk, n).wait();
+        key_host_stage = true;
+    } else {
+        d_smk = key;
+    }
 
     // 3. Index array [0, 1, ..., n-1]
     size_t *d_indices = scratch.d_indices;
@@ -2654,6 +2664,11 @@ inline void build_bvh(
 
     // 6. Build Tree Topology & Compute Internal Node BBoxes (leaving leaf arrays already set)
     build_tree(q, tree, d_smk, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, scratch.d_counters);
+
+    if (key_host_stage) {
+        q.wait();
+        q.copy(d_smk, key, n).wait();
+    }
 
     // Cleanup staging buffers
     free_device_readable(q, dev_pos_x, x_alloc);
